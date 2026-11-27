@@ -97,6 +97,11 @@ class DeliveryError(Exception):
     """A connection, login or protocol failure, already worded for people."""
 
 
+class ConnectionLost(DeliveryError):
+    """The connection dropped mid-message; it must be reopened before the
+    next one. Whether this message got out is unknown."""
+
+
 class Block:
     """One email from emails.txt."""
     __slots__ = ("msg_id", "addresses", "subject", "body")
@@ -496,7 +501,11 @@ def send(smtp, message):
     except smtplib.SMTPResponseException as exc:
         raise DeliveryError(
             f"{exc.smtp_code} {describe(Exception(exc.smtp_error))}") from exc
-    except (OSError, smtplib.SMTPException) as exc:
+    except (OSError, smtplib.SMTPServerDisconnected) as exc:
+        raise ConnectionLost(
+            f"{describe(exc)} - may or may not have been sent; check Sent "
+            "before re-running with --only/--force") from exc
+    except smtplib.SMTPException as exc:
         raise DeliveryError(describe(exc)) from exc
 
 
@@ -560,7 +569,14 @@ def deliver(plan, cfg, ledger_path, dry_run):
                     append_draft(imap, folder, message)
                     done, status = "drafted", "DRAFTED"
                 else:
-                    send(smtp, message)
+                    if smtp is None:  # dropped on an earlier message
+                        smtp = open_smtp(cfg)
+                    try:
+                        send(smtp, message)
+                    except ConnectionLost:
+                        close_quietly(None, smtp)
+                        smtp = None
+                        raise
                     done, status = "sent", "SENT"
             except DeliveryError as exc:
                 rows.append((block.msg_id, block.to, action, f"FAILED: {exc}"))
