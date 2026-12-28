@@ -6,7 +6,9 @@ LTS that hosts the **W2QS-1 node / W2QS BBS / W2QS-10 telnet server** —
 an RRI DTN Region 2 BPQ node in Vernon, NY.
 
 This guide was reconstructed on 2026-09-01 from the live machine's shell
-history, configs, scripts, and running processes. It documents only what
+history, configs, scripts, and running processes, and re-checked against
+the running node on 2026-12-28 (2 m packet moved from the IC-7100 to an
+FT-2980 on 2026-09-12). It documents only what
 is actually in use today — the machine's history also contains VNC,
 Chrome Remote Desktop, a `linbpq.service`/`rigctld.service` systemd pair,
 pat, and gpsd experiments that were all abandoned and are deliberately
@@ -24,9 +26,9 @@ pat, and gpsd experiments that were all abandoned and are deliberately
                       ┌────────────────────────────────────────────┐
                       │  tmux session "0" (everything runs here)   │
                       │                                            │
-  IC-7100 (2m packet) │  window A: ./direwolf-bpq-start.sh         │
-   USB ──────────────►│    rigctld -m 3070 (CAT/PTT) :4532         │
-   (CAT + soundcard)  │    direwolf (1200bd KISS-over-TCP) :8001   │
+  FT-2980 (2m packet) │  window A: ./direwolf-ft2980-start.sh      │
+   C-Media CM108 ────►│    direwolf (1200bd KISS-over-TCP) :8001   │
+   (audio + GPIO PTT) │    (no rigctld: FT-2980 has no CAT)        │
                       │                                            │
   FT-991A + VARA HF   │  window B: ./start_bpq.sh                  │
    USB ──────────────►│    Xvfb :99                                │
@@ -43,7 +45,7 @@ BPQ ports (from `bpq32.cfg`):
 |---|---|---|
 | 1 | AX/IP/UDP internet links | UDP 10093; MAPs to KY2D-0/1, KW1U-1, KC3BTV-1 |
 | 2 | Telnet server (W2QS-10) | TCP 8010, HTTP console 8012 |
-| 3 | 2 m packet 145.070 (IC-7100) | KISS over TCP → Dire Wolf at 127.0.0.1:8001 |
+| 3 | 2 m packet 145.070 (FT-2980) | KISS over TCP → Dire Wolf at 127.0.0.1:8001; Dire Wolf keys the rig through the C-Media CM108 dongle's GPIO |
 | 4 | HF Pactor (W2QS) | SCS PTC-IIusb on `/dev/ttyUSB_PTCIIUSB`, FT-991A rig control on `/dev/cp2105_enhanced` |
 | 5 | HF VARA (W2QS) | VARA.exe under Wine, TCP 127.0.0.1:8300 |
 
@@ -70,13 +72,19 @@ Configuration (small, changes occasionally):
   the telnet `USER=` line with a real password — treat as secret)**
 - `~/linbpq/linmail.cfg` — BBS/mail config (forwarding, users; large,
   maintained through the BBS web UI — do not try to recreate by hand)
-- `~/linbpq/direwolf.conf` — Dire Wolf soundmodem config
+- `~/linbpq/direwolf-ft2980.conf` + `~/linbpq/direwolf-ft2980-start.sh` —
+  the Dire Wolf config and start script **in use** (FT-2980 / CM108).
+  `direwolf.conf` + `direwolf-bpq-start.sh` are the older IC-7100 pair,
+  kept for swapping back
 - `~/linbpq/WP.cfg` — white pages
 - `/etc/udev/rules.d/99-usb-serial.rules` — stable serial-device names
+- `/etc/udev/rules.d/99-direwolf-cmedia.rules` — lets the `audio` group
+  drive the CM108 dongle's PTT (`/dev/hidraw*`); without it PTT only
+  works as root
 - `/etc/netplan/01-ax25.yaml` — network config (root-only; see §5)
 - `/etc/ax25/axports`
-- `~/ic7100-packet-start.sh`, `~/linbpq/direwolf-bpq-start.sh`,
-  `~/linbpq/start_bpq.sh`, `~/scripts/bpq_logs.sh`
+- `~/linbpq/start_bpq.sh`, `~/scripts/bpq_logs.sh`,
+  `~/ic7100-packet-start.sh` (§9 test stack only)
 - `crontab -l` output
 - `~/bpq-tasks/bpq.env` — gitignored; holds Telegram/QRZ credentials
 - `~/.wine/drive_c/VARA/VARA.ini` and `~/.wine/drive_c/VARA FM/` —
@@ -87,13 +95,25 @@ BBS data (changes daily — the hourly `bpq_logs.sh` cron copies it to
 same disk; sync them off-machine too):
 
 - `~/linbpq/Mail/` — all messages
-- `~/linbpq/DIRMES.SYS`, `~/linbpq/BPQNODES.dat`
+- `~/linbpq/DIRMES.SYS` (message index), `~/linbpq/WFBID.SYS` (BIDs
+  already seen — without it the rebuilt BBS accepts duplicate traffic),
+  `~/linbpq/BPQNODES.dat`
+
+`bpq_logs.sh` must be executable (`chmod +x`) or cron's hourly run fails
+silently — it did from Nov 2025 until 2026-12-28.
+
+The node also has restic (a repository was initialised in Sep 2026) and
+kopia installed, but **neither is scheduled**: `backup_node.sh` is the
+only backup actually being taken.
 
 Installers you'll need again:
 
 - VARA HF / VARA FM setup zips (kept in `~/vara-installers/`; also on
   winlink.org downloads)
-- `linbpq64` binary: `http://www.cantab.net/users/john.wiseman/Downloads/Beta/linbpq64`
+- `~/linbpq/linbpq64` — the exact binary in service (backed up, so a
+  rebuild runs the same version). Fallback download:
+  `http://www.cantab.net/users/john.wiseman/Downloads/Beta/linbpq64`
+  (a newer beta, not necessarily the same version)
 
 Also record the VARA license key somewhere safe if it isn't in VARA.ini.
 
@@ -180,6 +200,15 @@ SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="10c4", ENV{ID_MODEL_ID}=="ea70", ENV{ID_US
 SUBSYSTEM=="tty", ENV{ID_VENDOR_ID}=="10c4", ENV{ID_MODEL_ID}=="ea70", ENV{ID_USB_SERIAL_SHORT}=="011F44FB", ENV{ID_USB_INTERFACE_NUM}=="01", SYMLINK+="ttyUSB31"
 ```
 
+Also restore `/etc/udev/rules.d/99-direwolf-cmedia.rules` (Dire Wolf's
+stock rule), which gives the `audio` group access to the C-Media CM108
+dongle's GPIO so Dire Wolf can key the FT-2980 without root:
+
+```
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0d8c", GROUP="audio", MODE="0660"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="7388", GROUP="audio", MODE="0660"
+```
+
 Then: `sudo udevadm control --reload-rules && sudo udevadm trigger`.
 
 > **New hardware note:** the `ID_SERIAL` / `ID_SERIAL_SHORT` values are
@@ -188,8 +217,10 @@ Then: `sudo udevadm control --reload-rules && sudo udevadm trigger`.
 > the rule. The IC-7100 identifies itself by name, so its rules survive
 > cable/port changes.
 
-Verify: `ls -l /dev/ttyUSB_IC7100_A /dev/ttyUSB_PTCIIUSB /dev/cp2105_enhanced`
-(with the radios plugged in).
+Verify: `ls -l /dev/ttyUSB_PTCIIUSB /dev/cp2105_enhanced` and
+`ls -l /dev/hidraw*` (the CM108's node should be group `audio`), with
+the radios plugged in. The IC-7100 rules only matter if that radio is
+swapped back in.
 
 ---
 
@@ -254,21 +285,20 @@ BPQ launches VARA itself via port 5's config line
 
 ## 7. linbpq
 
-```bash
-mkdir ~/linbpq && cd ~/linbpq
-wget http://www.cantab.net/users/john.wiseman/Downloads/Beta/linbpq64
-chmod +x linbpq64
-```
-
 Restore from backup into `~/linbpq/`:
+
+- `linbpq64` (keep it executable: `chmod +x linbpq64`). Only if the
+  backup copy is missing, download it (see §1) — a different version.
 
 - `bpq32.cfg` (and the alternate-rig variants if wanted:
   `bpq32.cfg.ftdx10`, `bpq32.cfg.tentec`, `bpq32.cfg.ICOM` — the node
   has run with different HF rigs; the active file is the FT-991A/VARA/
-  Pactor + IC-7100 packet version described in §0)
-- `linmail.cfg`, `WP.cfg`, `DIRMES.SYS`, `BPQNODES.dat`
+  Pactor + FT-2980 packet version described in §0;
+  `bpq32.cfg.bak.pre-ft2980` is the last IC-7100 version)
+- `linmail.cfg`, `WP.cfg`, `DIRMES.SYS`, `WFBID.SYS`, `BPQNODES.dat`
 - the whole `Mail/` directory
-- `direwolf.conf`, `direwolf-bpq-start.sh`, `start_bpq.sh`
+- `direwolf-ft2980.conf`, `direwolf-ft2980-start.sh`, `start_bpq.sh`
+  (plus `direwolf.conf` / `direwolf-bpq-start.sh` for the IC-7100)
 
 `start_bpq.sh` is three lines:
 
@@ -285,26 +315,32 @@ here): the `PASSWORD=` sysop password and the telnet
 `USER=<user>,<password>,W2QS,"",sysop` line. The telnet user matches
 `BPQ_USER` in this repo's `bpq.env`.
 
-`direwolf.conf` (current contents, for reference):
+`direwolf-ft2980.conf` (current settings, for reference):
 
 ```
-ADEVICE plughw:1,0          # IC-7100 USB audio codec — check card no. with arecord -l
+ADEVICE plughw:Device,0     # C-Media dongle, by ALSA card name (card "Device")
 ACHANNELS 1
 CHANNEL 0
 MYCALL W2QS-7
 MODEM 1200
-PTT RIG 2 127.0.0.1:4532    # PTT via rigctld
-TXDELAY 100
-TXTAIL 30
+PTT CM108                   # keys the FT-2980 via the dongle's GPIO
+TXDELAY 30
+TXTAIL 5
 PERSIST 63
 SLOTTIME 10
 AGWPORT 8000
 KISSPORT 8001               # bpq32.cfg port 3 connects here
 ```
 
-`direwolf-bpq-start.sh` starts rigctld for the IC-7100
-(`-m 3070 -s 19200 -c 0x88` on `/dev/serial/by-id/*IC-7100*_A-if00-port0`),
-waits until CAT answers, then runs Dire Wolf in the foreground.
+`direwolf-ft2980-start.sh` checks that the C-Media card and its
+`/dev/hidraw*` PTT device are present and writable, sets the card's
+capture gain (step 17) and turns its AGC off — ALSA mixer levels don't
+survive a reboot — then runs Dire Wolf in the foreground. The FT-2980
+has no CAT, so there is no rigctld.
+
+The older IC-7100 setup is `direwolf.conf` + `direwolf-bpq-start.sh`,
+which starts rigctld (`-m 3070 -s 19200 -c 0x88` on
+`/dev/serial/by-id/*IC-7100*_A-if00-port0`) and keys PTT through it.
 
 ### Swapping in a different radio (regenerating the config)
 
@@ -381,9 +417,9 @@ Everything runs in one tmux session, started manually after boot:
 ```bash
 tmux new -s linbpq            # or plain `tmux`
 
-# window 1 — radio stack
+# window 1 — 2 m radio stack
 cd ~/linbpq
-./direwolf-bpq-start.sh       # rigctld + direwolf; stays in foreground
+./direwolf-ft2980-start.sh    # direwolf (CM108 PTT); stays in foreground
 
 # window 2 (Ctrl-b c) — BPQ
 cd ~/linbpq
@@ -398,10 +434,12 @@ or BPQ's port 3 won't attach.
 ### Verify
 
 ```bash
-nmap localhost                # expect 8000/8001 (direwolf), 8010/8012 (BPQ), 4532 (rigctld)
+nmap localhost                # expect 8000/8001 (direwolf), 8010/8012 (BPQ)
 telnet localhost 8010         # BPQ telnet login with the bpq32.cfg USER
-rigctl -m 2 -r localhost:4532 f   # IC-7100 frequency via rigctld
 ```
+
+(With the IC-7100 setup instead, also expect 4532 and check
+`rigctl -m 2 -r localhost:4532 f`.)
 
 Browse the node console at `http://<host>:8012`. Check
 `~/linbpq/logs/log_<date>_BBS.txt` for BBS activity, and confirm AXIP
@@ -412,6 +450,7 @@ reachable/forwarded if behind NAT).
 
 ## 9. Optional: kernel AX.25 test stack (axcall)
 
+IC-7100 only — not usable with the current FT-2980 setup.
 For interactive keyboard connects on 2 m without BPQ,
 `~/ic7100-packet-start.sh` builds a kernel AX.25 stack (rigctld +
 direwolf + kissattach + mkiss → `ax0`). It needs:
@@ -447,6 +486,7 @@ Supporting dirs and log-backup script:
 
 ```bash
 mkdir -p ~/scripts ~/bpq_backup_logs ~/bpq_mail_archive ~/bpq_cron_logs
+chmod +x ~/scripts/bpq_logs.sh    # after restoring it — cron runs it directly
 ```
 
 `~/scripts/bpq_logs.sh`:
@@ -464,13 +504,17 @@ echo "Done"
 
 Crontab (`crontab -e`):
 
+Restore it from the backup's `meta/crontab.txt`. As of 2026-12-28:
+
 ```cron
 0 * * * * /home/shaun/scripts/bpq_logs.sh
-0 */12 * * * source /home/shaun/bpq-tasks/bpq.env && /usr/bin/python3 /home/shaun/bpq-tasks/bpq_admin.py notify-stale >> /home/shaun/bpq-tasks/bpq_admin.log 2>&1
+0 8,20 * * * /bin/bash -c 'source /home/shaun/bpq-tasks/bpq.env && exec /usr/bin/python3 /home/shaun/bpq-tasks/bpq_admin.py notify-stale' >> /home/shaun/bpq-tasks/bpq_admin.log 2>&1
+*/30 * * * * /bin/bash -c 'source /home/shaun/bpq-tasks/bpq.env && exec /usr/bin/python3 /home/shaun/bpq-tasks/check_bbs_activity.py --heartbeat --local' >> /home/shaun/bpq-tasks/bpq_admin.log 2>&1
+*/10 * * * * /bin/bash -c 'source /home/shaun/bpq-tasks/bpq.env && exec /usr/bin/python3 /home/shaun/bpq-tasks/check_node_health.py' >> /home/shaun/bpq-tasks/bpq_admin.log 2>&1
 ```
 
-(The old box also had a `*/1 * * * * ~/bin/conky/grid` line from the
-73Linux desktop setup — cosmetic, skip it.)
+(The machine also has a `*/1 * * * * /home/shaun/bin/conky/grid` line
+from the 73Linux desktop setup — cosmetic, skip it.)
 
 ---
 
@@ -479,8 +523,8 @@ Crontab (`crontab -e`):
 Present in the old machine's history/filesystem but **not in use** —
 listed so a future rebuild doesn't waste time on them:
 
-- `linbpq.service` + `/usr/local/bin/linbpq-xvfb.sh` and
-  `rigctld.service` (FTdx10-era): both installed but **disabled**; the
+- `linbpq.service` + `/usr/local/bin/linbpq-xvfb.sh`, `rigctld.service`
+  (FTdx10-era) and `direwolf.service`: all installed but **disabled**; the
   tmux runbook in §8 replaced them. Re-enabling `linbpq.service` is a
   reasonable future improvement, but its wrapper doesn't start Dire Wolf
   first, so it would need work.
@@ -495,12 +539,14 @@ listed so a future rebuild doesn't waste time on them:
 ## 12. Post-rebuild checklist
 
 - [ ] Tailscale up, SSH keys restored, machine reachable at its tailnet name
-- [ ] `ls -l /dev/ttyUSB_IC7100_A /dev/ttyUSB_PTCIIUSB /dev/cp2105_enhanced` all resolve
+- [ ] `ls -l /dev/ttyUSB_PTCIIUSB /dev/cp2105_enhanced` resolve; the CM108's `/dev/hidraw*` is group `audio`
 - [ ] `netplan` applied; LAN, internet, hamnet (10.6.6.1) and tailnet all ping
-- [ ] tmux stack up; `nmap localhost` shows 4532, 8000/8001, 8010, 8012
+- [ ] tmux stack up; `nmap localhost` shows 8000/8001, 8010, 8012
+- [ ] `/usr/bin/wine-stable` exists (bpq32.cfg port 5 launches VARA through it)
 - [ ] Telnet login works; `bpq_admin.py list` from this repo succeeds
 - [ ] VARA window appears in BPQ (check via HTTP console); VARA shows **licensed**, not trial
 - [ ] Heard stations appear on port 3 (`MHEARD`) and AXIP nodes repopulate
 - [ ] A test message to the BBS forwards correctly
 - [ ] Cron jobs firing (`grep CRON /var/log/syslog`); notify-stale Telegram message arrives
+- [ ] `~/bpq_mail_archive` updates on the hour (proves `bpq_logs.sh` is executable)
 - [ ] Off-machine backup of §1 files re-established from the new build

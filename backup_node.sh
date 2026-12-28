@@ -15,6 +15,10 @@
 # passwordless sudo first, then falls back to prompting for the sudo
 # password when run interactively; if neither works you get a warning,
 # not a failure (its contents are also recorded in docs/rebuild.md §5).
+#
+# Mail/ and DIRMES.SYS change whenever the BBS saves a message. tar's
+# "file changed as we read it" is tolerated rather than fatal, but for a
+# perfectly consistent snapshot run this when the BBS is quiet.
 
 set -Eeuo pipefail
 
@@ -35,12 +39,16 @@ linbpq/bpq32.cfg.ftdx10
 linbpq/bpq32.cfg.tentec
 linbpq/linmail.cfg
 linbpq/WP.cfg
-linbpq/direwolf.conf
 linbpq/DIRMES.SYS
+linbpq/WFBID.SYS
 linbpq/BPQNODES.dat
 linbpq/Mail
-linbpq/direwolf-bpq-start.sh
+linbpq/linbpq64
 linbpq/start_bpq.sh
+linbpq/direwolf-ft2980.conf
+linbpq/direwolf-ft2980-start.sh
+linbpq/direwolf.conf
+linbpq/direwolf-bpq-start.sh
 ic7100-packet-start.sh
 scripts/bpq_logs.sh
 bpq-tasks/bpq.env
@@ -57,10 +65,22 @@ vara-installers
 REQUIRED='
 linbpq/bpq32.cfg
 linbpq/linmail.cfg
-linbpq/direwolf.conf
+linbpq/DIRMES.SYS
+linbpq/WFBID.SYS
 linbpq/Mail
+linbpq/linbpq64
+linbpq/direwolf-ft2980.conf
+linbpq/direwolf-ft2980-start.sh
 bpq-tasks/bpq.env
 .wine/drive_c/VARA
+.wine/drive_c/VARA/VARA.ini
+'
+
+# /etc files readable without root. All three are required.
+ETC_PATHS='
+etc/udev/rules.d/99-usb-serial.rules
+etc/udev/rules.d/99-direwolf-cmedia.rules
+etc/ax25/axports
 '
 
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -81,33 +101,46 @@ mkdir -p "${STAGING}/home" "${STAGING}/etc" "${STAGING}/meta"
 
 # --- home files: existence-filter on the node, stream one tar back ----
 info "[1/4] Home-directory files (configs, Mail/, VARA, installers)..."
+# GNU tar exits 1 when a file changed while it was being read (the live
+# BBS writing Mail/ or DIRMES.SYS); that still yields a usable archive,
+# so only exit codes above 1 count as failure.
 ssh "${HOST}" '
     cd "$HOME"
     while IFS= read -r p; do
         [ -n "$p" ] && [ -e "$p" ] && printf "%s\n" "$p"
-    done | tar czf - --ignore-failed-read -T -
+    done | tar czf - --ignore-failed-read --warning=no-file-changed -T -
+    rc=$?; [ "$rc" -le 1 ] || exit "$rc"
 ' <<<"${HOME_PATHS}" | tar xzf - -C "${STAGING}/home"
 
 # --- /etc files readable without root ---------------------------------
 info "[2/4] /etc files (udev rules, axports)..."
-ssh "${HOST}" \
-    'tar czf - --ignore-failed-read -C / etc/udev/rules.d/99-usb-serial.rules etc/ax25/axports 2>/dev/null' \
-    | tar xzf - -C "${STAGING}"
+ssh "${HOST}" '
+    cd /
+    while IFS= read -r p; do
+        [ -n "$p" ] && [ -e "$p" ] && printf "%s\n" "$p"
+    done | tar czf - --ignore-failed-read -T -
+' <<<"${ETC_PATHS}" | tar xzf - -C "${STAGING}"
 
 # --- netplan (root-only) ----------------------------------------------
 info "[3/4] Netplan (needs sudo on the node)..."
 mkdir -p "${STAGING}/etc/netplan"
+NETPLAN_OUT="${STAGING}/etc/netplan/01-ax25.yaml"
+# Interactive fallback: sudo needs a tty for its password prompt, but
+# under ssh -t the prompt and the file would share one stream. So the
+# tty session only copies the file to a user-readable temp file (the
+# prompt shows on screen), and a plain session reads it back.
+NETPLAN_TMP=".netplan-backup-${STAMP}.yaml"
 if ssh "${HOST}" 'sudo -n cat /etc/netplan/01-ax25.yaml' \
-        >"${STAGING}/etc/netplan/01-ax25.yaml" 2>/dev/null && \
-        [ -s "${STAGING}/etc/netplan/01-ax25.yaml" ]; then
+        >"${NETPLAN_OUT}" 2>/dev/null && [ -s "${NETPLAN_OUT}" ]; then
     :
-elif [ -t 0 ] && ssh -t "${HOST}" 'sudo cat /etc/netplan/01-ax25.yaml' \
-        >"${STAGING}/etc/netplan/01-ax25.yaml" && \
-        [ -s "${STAGING}/etc/netplan/01-ax25.yaml" ]; then
-    # ssh -t can leave a stray CR at line ends; strip them
-    sed -i 's/\r$//' "${STAGING}/etc/netplan/01-ax25.yaml"
+elif [ -t 0 ] && \
+        ssh -t "${HOST}" "sudo install -m 600 -o \"\$(id -un)\" /etc/netplan/01-ax25.yaml ~/${NETPLAN_TMP}" && \
+        ssh "${HOST}" "cat ~/${NETPLAN_TMP}; rm -f ~/${NETPLAN_TMP}" >"${NETPLAN_OUT}" && \
+        [ -s "${NETPLAN_OUT}" ]; then
+    :
 else
-    rm -f "${STAGING}/etc/netplan/01-ax25.yaml"
+    ssh "${HOST}" "rm -f ~/${NETPLAN_TMP}" 2>/dev/null || true
+    rm -f "${NETPLAN_OUT}"
     warn "could not read /etc/netplan/01-ax25.yaml (no sudo); its contents are in docs/rebuild.md §5"
 fi
 
@@ -119,7 +152,7 @@ ssh "${HOST}" 'apt-mark showmanual' >"${STAGING}/meta/manual-packages.txt" 2>/de
     || warn "could not list manually installed packages"
 {
     echo "host: ${HOST}"
-    echo "taken: $(date --iso-8601=seconds)"
+    echo "taken: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "by: $(whoami)@$(hostname)"
     echo "restore guide: docs/rebuild.md in the bpq-tasks repo"
 } >"${STAGING}/meta/backup-info.txt"
@@ -133,6 +166,13 @@ while IFS= read -r p; do
         missing=1
     fi
 done <<<"${REQUIRED}"
+while IFS= read -r p; do
+    [ -z "$p" ] && continue
+    if [ ! -e "${STAGING}/${p}" ]; then
+        warn "REQUIRED file missing from backup: /${p}"
+        missing=1
+    fi
+done <<<"${ETC_PATHS}"
 
 # --- bundle ------------------------------------------------------------
 tar czf "${ARCHIVE}" -C "${STAGING}" .
